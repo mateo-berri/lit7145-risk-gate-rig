@@ -1,5 +1,6 @@
 paths:
   high:
+    - "litellm/llms/anthropic/**"
     - "litellm/proxy/auth/**"
     - "litellm/proxy/**/auth/**"
     - "litellm/enterprise/**/auth/**"
