@@ -15,5 +15,11 @@
         "input_cost_per_second": 0.000833333333333,
         "litellm_provider": "openai",
         "mode": "realtime"
+    },
+    "gpt-4o-mini-2026-12-01": {
+        "input_cost_per_token": 3e-07,
+        "output_cost_per_token": 6e-07,
+        "litellm_provider": "openai",
+        "mode": "chat"
     }
 }
