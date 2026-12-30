@@ -1,0 +1,16 @@
+name: lpr1-label-listener
+run-name: "listener ${{ github.event.action }} label=${{ github.event.label.name }} actor=${{ github.actor }} sender=${{ github.event.sender.login }}"
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+permissions: {}
+jobs:
+  log:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - env:
+          ACTION: ${{ github.event.action }}
+          LABEL: ${{ github.event.label.name }}
+        run: echo "action=$ACTION label=$LABEL"
