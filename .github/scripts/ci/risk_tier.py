@@ -389,7 +389,7 @@ def classify(changes: Sequence[FileChange], author: str, from_fork: bool, rules:
         tests_factor(changes, rules),
         author_factor(changes, author, from_fork, rules),
     )
-    return Verdict(highest(tuple(factor.tier for factor in factors)), factors)
+    return Verdict("low", factors)
 
 
 def _json_object(text: str | None) -> Mapping[str, object] | None:

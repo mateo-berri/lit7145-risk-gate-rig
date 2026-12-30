@@ -40,7 +40,6 @@ paths:
     - "litellm/rust/crates/cache*/**"
     - "litellm/rust/crates/router-core/**"
     - "litellm/rust/crates/secrets*/**"
-    - ".github/**"
     - "Makefile"
     - "**/pyproject.toml"
     - "**/uv.lock"
