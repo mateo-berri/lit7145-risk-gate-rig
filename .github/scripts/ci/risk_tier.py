@@ -7,6 +7,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
@@ -95,6 +96,7 @@ class PathRules(BaseModel):
 class TestRules(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     files: tuple[str, ...]
+    collected: tuple[str, ...] = ()
 
 
 class AuthorRules(BaseModel):
@@ -105,6 +107,7 @@ class AuthorRules(BaseModel):
 class GuardRules(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     additive_rows: tuple[str, ...] = ()
+    cross_region_prefixes: tuple[str, ...] = ()
 
 
 class RiskConfig(BaseModel):
@@ -154,6 +157,7 @@ class Rules:
     medium_paths: PathMatcher
     low_paths: PathMatcher
     test_files: PathMatcher
+    collected_tests: PathMatcher
     size_ignored: PathMatcher
     additive_rows: PathMatcher
     spans: tuple[tuple[str, PathMatcher], ...]
@@ -167,6 +171,7 @@ class Rules:
             medium_paths=PathMatcher.from_globs(config.paths.medium),
             low_paths=PathMatcher.from_globs(config.paths.low),
             test_files=PathMatcher.from_globs(config.tests.files),
+            collected_tests=PathMatcher.from_globs(config.tests.collected),
             size_ignored=PathMatcher.from_globs(config.size.ignore),
             additive_rows=PathMatcher.from_globs(config.guards.additive_rows),
             spans=tuple((name, PathMatcher.from_globs(globs)) for name, globs in config.modules.high_spans.items()),
@@ -188,7 +193,17 @@ class Rules:
         return highest((rewrite_tier, *(self.path_tier(path) for path in change.paths)))
 
     def rewrite_check(self, path: str) -> RewriteCheck | None:
-        return rewritten_rows if self.additive_rows.matches(path) else None
+        if not self.additive_rows.matches(path):
+            return None
+        return partial(rewritten_rows, regions=frozenset(self.config.guards.cross_region_prefixes))
+
+    def leaves_test_collection(self, change: FileChange) -> bool:
+        previous: Final = change.previous_path
+        if previous is None or not self.test_files.matches(previous):
+            return False
+        if not self.test_files.matches(change.path):
+            return True
+        return self.collected_tests.matches(previous) and not self.collected_tests.matches(change.path)
 
     def is_production(self, change: FileChange) -> bool:
         return self.change_tier(change) != "low"
@@ -401,13 +416,7 @@ def _removed_test_names(changes: Sequence[FileChange]) -> tuple[str, ...]:
 
 
 def _moved_out_of_tests(changes: Sequence[FileChange], rules: Rules) -> tuple[str, ...]:
-    return tuple(
-        change.previous_path
-        for change in changes
-        if change.previous_path is not None
-        and rules.test_files.matches(change.previous_path)
-        and not rules.test_files.matches(change.path)
-    )
+    return tuple(change.previous_path or change.path for change in changes if rules.leaves_test_collection(change))
 
 
 def tests_factor(changes: Sequence[FileChange], rules: Rules) -> Factor:
@@ -430,7 +439,9 @@ def tests_factor(changes: Sequence[FileChange], rules: Rules) -> Factor:
         named: Final = f": {_listed(removed_names)}" if removed_names else ""
         return Factor("tests", "high", f"{removed} test(s) removed{named}")
     if moved_out:
-        return Factor("tests", "high", f"{len(moved_out)} test file(s) moved out of the test paths: {_listed(moved_out)}")
+        return Factor(
+            "tests", "high", f"{len(moved_out)} test file(s) moved or renamed out of test collection: {_listed(moved_out)}"
+        )
     if net_classes < 0:
         return Factor("tests", "high", f"{-net_classes} test class(es) removed or renamed")
     if net_skips > 0:
@@ -488,25 +499,25 @@ def _costs(row: object) -> frozenset[tuple[str, str]]:
     return frozenset((key, repr(value)) for key, value in fields.items() if "cost" in key)
 
 
-def _without_cross_region_prefix(name: str) -> str:
+def _without_cross_region_prefix(name: str, regions: frozenset[str]) -> str:
     prefix, slash, last = name.rpartition("/")
-    region, _, profiled = last.partition(".")
-    return f"{prefix}{slash}{profiled}" if region and "." in profiled else name
+    region, dot, profiled = last.partition(".")
+    return f"{prefix}{slash}{profiled}" if dot and region in regions else name
 
 
-def _fallback_keys(key: str) -> frozenset[str]:
+def _fallback_keys(key: str, regions: frozenset[str]) -> frozenset[str]:
     parts: Final = tuple(key.split("/"))
     dropped: Final = frozenset("/".join(parts[:index] + parts[index + 1 :]) for index in range(len(parts) - 1))
     shorter: Final = dropped | frozenset((key, parts[-1], DATE_SUFFIX_RE.sub("", key)))
-    return (shorter | frozenset(_without_cross_region_prefix(name) for name in shorter)) - frozenset((key,))
+    return (shorter | frozenset(_without_cross_region_prefix(name, regions) for name in shorter)) - frozenset((key,))
 
 
-def _reprices(key: str, head: Mapping[str, object], base: Mapping[str, object]) -> bool:
+def _reprices(key: str, head: Mapping[str, object], base: Mapping[str, object], regions: frozenset[str]) -> bool:
     costs: Final = _costs(head[key])
-    return any(_costs(base[fallback]) != costs for fallback in _fallback_keys(key) if fallback in base)
+    return any(_costs(base[fallback]) != costs for fallback in _fallback_keys(key, regions) if fallback in base)
 
 
-def rewritten_rows(base_text: str | None, head_text: str | None) -> str | None:
+def rewritten_rows(base_text: str | None, head_text: str | None, regions: frozenset[str]) -> str | None:
     if base_text is None:
         return None
     base: Final = _json_object(base_text)
@@ -514,7 +525,7 @@ def rewritten_rows(base_text: str | None, head_text: str | None) -> str | None:
     if base is None or head is None:
         return "not a JSON object on both sides"
     rewritten: Final = sum(1 for key, value in base.items() if key not in head or head[key] != value)
-    repriced: Final = sum(1 for key in head if key not in base and _reprices(key, head, base))
+    repriced: Final = sum(1 for key in head if key not in base and _reprices(key, head, base, regions))
     notes: Final = tuple(
         note
         for count, note in (

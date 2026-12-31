@@ -195,6 +195,13 @@ tests:
     - "**/*.spec.*"
     - "**/__tests__/**"
     - "**/*_test.go"
+  collected:
+    - "**/test_*.py"
+    - "**/*_test.py"
+    - "**/*.test.*"
+    - "**/*.spec.*"
+    - "**/__tests__/**"
+    - "**/*_test.go"
 
 authors:
   low:
@@ -204,3 +211,4 @@ guards:
   additive_rows:
     - "model_prices_and_context_window.json"
     - "litellm/model_prices_and_context_window_backup.json"
+  cross_region_prefixes: [global, us, eu, apac, jp, au, ca, in, us-gov]
