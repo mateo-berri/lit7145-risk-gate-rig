@@ -1,3 +1,4 @@
 # risk-gate rig
 
 A scratch repo that runs the risk-gate workflow from BerriAI/litellm PR 40171 against sample pull requests.
+Moving a test file out of tests/ should rate high.
