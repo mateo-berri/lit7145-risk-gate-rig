@@ -15,5 +15,10 @@
         "input_cost_per_second": 0.000833333333333,
         "litellm_provider": "openai",
         "mode": "realtime"
+    },
+    "bedrock_mantle/openai.gpt-live-1.2": {
+        "input_cost_per_second": 0.000916666666666,
+        "litellm_provider": "bedrock_mantle",
+        "mode": "realtime"
     }
 }
