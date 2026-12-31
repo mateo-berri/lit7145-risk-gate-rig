@@ -1,7 +1,7 @@
 from litellm.llms.anthropic.probe import transform
 
 
-class TestProbeCases:
+class ProbeCases:
     def test_transform_adds_one(self):
         assert transform(1) == 2
 
