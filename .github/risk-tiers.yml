@@ -200,7 +200,6 @@ tests:
     - "**/*_test.py"
     - "**/*.test.*"
     - "**/*.spec.*"
-    - "**/__tests__/**"
     - "**/*_test.go"
 
 authors:
