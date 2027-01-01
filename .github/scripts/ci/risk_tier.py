@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import posixpath
 import re
 import subprocess
 import sys
@@ -97,6 +98,7 @@ class RunnerRules(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     include: tuple[str, ...]
     exclude: tuple[str, ...] = ()
+    ignore_case: bool = False
 
 
 class TestRules(BaseModel):
@@ -131,8 +133,8 @@ class PathMatcher:
     patterns: tuple[re.Pattern[str], ...]
 
     @staticmethod
-    def from_globs(globs: Sequence[str]) -> PathMatcher:
-        return PathMatcher(tuple(glob_to_regex(glob) for glob in globs))
+    def from_globs(globs: Sequence[str], ignore_case: bool = False) -> PathMatcher:
+        return PathMatcher(tuple(glob_to_regex(glob, ignore_case) for glob in globs))
 
     def matches(self, path: str) -> bool:
         return any(pattern.fullmatch(path) for pattern in self.patterns)
@@ -145,7 +147,10 @@ class RunnerMatcher:
 
     @staticmethod
     def from_rules(rules: RunnerRules) -> RunnerMatcher:
-        return RunnerMatcher(PathMatcher.from_globs(rules.include), PathMatcher.from_globs(rules.exclude))
+        return RunnerMatcher(
+            PathMatcher.from_globs(rules.include, rules.ignore_case),
+            PathMatcher.from_globs(rules.exclude, rules.ignore_case),
+        )
 
     def collects(self, path: str) -> bool:
         return self.include.matches(path) and not self.exclude.matches(path)
@@ -228,7 +233,9 @@ class Rules:
             return False
         if not self.test_files.matches(change.path):
             return True
-        return self.collects(previous) and not self.collects(change.path)
+        if not self.collects(previous):
+            return False
+        return posixpath.dirname(previous) != posixpath.dirname(change.path) or not self.collects(change.path)
 
     def is_production(self, change: FileChange) -> bool:
         return self.change_tier(change) != "low"
@@ -271,8 +278,9 @@ class Verdict:
         return json.dumps(payload, indent=2)
 
 
-def glob_to_regex(pattern: str) -> re.Pattern[str]:
-    return re.compile("".join(_translate_glob_token(token) for token in GLOB_TOKEN_RE.split(pattern)), re.DOTALL)
+def glob_to_regex(pattern: str, ignore_case: bool = False) -> re.Pattern[str]:
+    flags: Final = re.DOTALL | re.IGNORECASE if ignore_case else re.DOTALL
+    return re.compile("".join(_translate_glob_token(token) for token in GLOB_TOKEN_RE.split(pattern)), flags)
 
 
 def _translate_glob_token(token: str) -> str:
@@ -440,8 +448,8 @@ def _test_names(lines: Sequence[str]) -> frozenset[str]:
     return frozenset(match[1] or match[3] or match[4] for line in lines if (match := TEST_NAME_RE.match(line)))
 
 
-def _removed_test_names(collected_before: Sequence[FileChange], collected_after: Sequence[FileChange]) -> tuple[str, ...]:
-    deleted: Final = _test_names(tuple(line for change in collected_before for line in change.deleted_lines))
+def _removed_test_names(tests_before: Sequence[FileChange], collected_after: Sequence[FileChange]) -> tuple[str, ...]:
+    deleted: Final = _test_names(tuple(line for change in tests_before for line in change.deleted_lines))
     added: Final = _test_names(tuple(line for change in collected_after for line in change.added_lines))
     return tuple(sorted(deleted - added))
 
@@ -456,30 +464,30 @@ def tests_factor(changes: Sequence[FileChange], rules: Rules) -> Factor:
     inline_rust: Final = tuple(
         change for change in changes if change.path.endswith(".rs") and not rules.test_files.matches(change.path)
     )
-    collected_before: Final = tuple(
-        change for change in changes if rules.collects_test(change.previous_path or change.path)
+    tests_before: Final = tuple(
+        change for change in changes if rules.test_files.matches(change.previous_path or change.path)
     )
     collected_after: Final = tuple(change for change in changes if rules.collects_test(change.path))
     net_tests: Final = (
         _added(collected_after, TEST_DEF_RE)
-        - _deleted(collected_before, TEST_DEF_RE)
+        - _deleted(tests_before, TEST_DEF_RE)
         + _net(inline_rust, RUST_TEST_ATTR_RE)
     )
-    removed_names: Final = _removed_test_names(collected_before, collected_after)
+    removed_names: Final = _removed_test_names(tests_before, collected_after)
     removed: Final = max(-net_tests, len(removed_names))
     net_skips: Final = _net(test_changes, SKIP_RE) + _net(inline_rust, RUST_IGNORE_RE)
     silenced: Final = sum(
         max(_net((change,), SKIP_CALL_RE), 0) for change in test_changes if _net((change,), TEST_DEF_RE) <= 0
     )
     net_asserts: Final = _net(test_changes, ASSERT_RE) + _net(inline_rust, RUST_ASSERT_RE)
-    net_classes: Final = _added(collected_after, TEST_CLASS_RE) - _deleted(collected_before, TEST_CLASS_RE)
+    net_classes: Final = _added(collected_after, TEST_CLASS_RE) - _deleted(tests_before, TEST_CLASS_RE)
     production_changed: Final = any(rules.is_production(change) for change in changes)
     if removed > 0:
         named: Final = f": {_listed(removed_names)}" if removed_names else ""
         return Factor("tests", "high", f"{removed} test(s) removed{named}")
     if moved_out:
         return Factor(
-            "tests", "high", f"{len(moved_out)} test file(s) moved or renamed out of test collection: {_listed(moved_out)}"
+            "tests", "high", f"{len(moved_out)} test file(s) moved to another folder or out of test collection: {_listed(moved_out)}"
         )
     if net_classes < 0:
         return Factor("tests", "high", f"{-net_classes} test class(es) removed or renamed")
