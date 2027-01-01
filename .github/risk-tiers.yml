@@ -89,6 +89,8 @@ paths:
     - "litellm/proxy/vertex_ai_endpoints/**"
     - "**/pyrightconfig.json"
     - "**/pytest.ini"
+    - "**/vitest.config.*"
+    - "tests/e2e/ui/*.config.ts"
     - "**/ruff*.toml"
     - "**/tsconfig*.json"
     - "**/eslint.config.*"
@@ -231,7 +233,10 @@ tests:
     - include: ["tests/e2e/ui/**/oidc/**/*.spec.ts"]
     - include: ["tests/e2e/ui/controlPlane/**/*.spec.ts"]
     - include: ["tests/e2e/ui/tests/integrationCritical/**/*.spec.ts"]
-    - include: ["litellm/rust/crates/*/src/**/*.rs", "litellm/rust/crates/*/tests/**/*.rs"]
+    - include:
+        - "litellm/rust/crates/*/src/**/*.rs"
+        - "litellm/rust/crates/*/tests/*.rs"
+        - "litellm/rust/crates/*/tests/*/main.rs"
 
 authors:
   low:

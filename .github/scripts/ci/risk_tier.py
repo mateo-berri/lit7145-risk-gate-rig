@@ -22,7 +22,7 @@ ReadFile: TypeAlias = Callable[[str, str], str | None]
 RewriteCheck: TypeAlias = Callable[[str | None, str | None], str | None]
 
 TEST_DEF_RE: Final = re.compile(
-    r"^\s*(?:async\s+)?def\s+test_|^\s*(?:it|test)\(|^\s*#\[(?:\w+::)?test\b|^\s*func\s+Test\w*\("
+    r"^\s*(?:async\s+)?def\s+test_|^\s*(?:it|test)\(|^\s*#\[(?:\w+::)?(?:test|rstest)\b|^\s*func\s+Test\w*\("
 )
 TEST_NAME_RE: Final = re.compile(
     r"^\s*(?:async\s+)?def\s+(test_\w+)|^\s*(?:it|test)\(\s*([\"'`])(.+?)\2|^\s*func\s+(Test\w*)\("
@@ -32,13 +32,17 @@ SKIP_RE: Final = re.compile(
     r"pytest\.mark\.(?:skip(?!if)|xfail)|unittest\.skip\b"
     r"|\b(?:it|test|describe)\.(?:skip\(\s*[\"'`]|only\()|\bx(?:it|test|describe)\(|#\[ignore\b"
     r"|\bskip(?:if|If)\(\s*True\b|^\s*__test__\s*=\s*False\b"
+    r"|\bcollect_ignore(?:_glob)?\s*[+=]|\bdef\s+pytest_(?:ignore_collect|collection_modifyitems)\b"
 )
-RUST_TEST_ATTR_RE: Final = re.compile(r"^\s*#\[(?:\w+::)?test\b")
+RUST_TEST_ATTR_RE: Final = re.compile(r"^\s*#\[(?:\w+::)?(?:test|rstest)\b")
+RUST_MOD_RE: Final = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;")
+RUST_TEST_MOD_RE: Final = re.compile(r"^\s*mod\s+tests?\s*;")
 RUST_IGNORE_RE: Final = re.compile(r"^\s*#\[ignore\b")
 RUST_ASSERT_RE: Final = re.compile(r"\bassert(?:_eq|_ne)?!\(")
 SKIP_CALL_RE: Final = re.compile(
     r"\bpytest\.(?:skip|importorskip)\(|\b(?:it|test|describe)\.fixme\(|@pytest\.mark\.skipif\(|@unittest\.skip(?:If|Unless)\("
     r"|\bpytestmark\s*=.*\bskipif\(|\btest\.skip\((?!\s*[\"'`])"
+    r"|\b(?:it|test|describe)\.(?:skipIf|runIf)\(|\bt\.Skip(?:Now|f)?\(|\braise\s+(?:unittest\.)?SkipTest\b"
 )
 ASSERT_RE: Final = re.compile(
     r"^\s*assert\b(?!\s+(?:True|1)\s*(?:[,#].*)?$)(?!\s+(\w+)\s*==\s*\1\s*(?:[,#].*)?$)"
@@ -481,6 +485,8 @@ def tests_factor(changes: Sequence[FileChange], rules: Rules) -> Factor:
     )
     net_asserts: Final = _net(test_changes, ASSERT_RE) + _net(inline_rust, RUST_ASSERT_RE)
     net_classes: Final = _added(collected_after, TEST_CLASS_RE) - _deleted(tests_before, TEST_CLASS_RE)
+    rust_tests: Final = tuple(change for change in test_changes if change.path.endswith(".rs"))
+    net_modules: Final = _net(rust_tests, RUST_MOD_RE) + _net(inline_rust, RUST_TEST_MOD_RE)
     production_changed: Final = any(rules.is_production(change) for change in changes)
     if removed > 0:
         named: Final = f": {_listed(removed_names)}" if removed_names else ""
@@ -491,6 +497,8 @@ def tests_factor(changes: Sequence[FileChange], rules: Rules) -> Factor:
         )
     if net_classes < 0:
         return Factor("tests", "high", f"{-net_classes} test class(es) removed or renamed")
+    if net_modules < 0:
+        return Factor("tests", "high", f"{-net_modules} Rust test module declaration(s) removed")
     if net_skips > 0:
         return Factor("tests", "high", f"{net_skips} skip marker(s) added")
     if silenced > 0:
