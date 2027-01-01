@@ -195,20 +195,45 @@ tests:
     - "**/*.spec.*"
     - "**/__tests__/**"
     - "**/*_test.go"
-  collected:
-    - "**/test_*.py"
-    - "**/*_test.py"
-    - "**/*_test.go"
-    - "litellm/ui/litellm-dashboard/src/**/*.test.ts"
-    - "litellm/ui/litellm-dashboard/src/**/*.test.tsx"
-    - "litellm/ui/litellm-dashboard/tests/**/*.test.ts"
-    - "litellm/ui/litellm-dashboard/tests/**/*.test.tsx"
-    - "litellm/vscode-extension/test/**/*.test.ts"
-    - "litellm/scripts/*.test.ts"
-    - "tests/e2e/ui/**/*.spec.ts"
-    - "tests/e2e/ui/**/*.setup.ts"
-    - "litellm/rust/crates/*/tests/*.rs"
-    - "litellm/rust/crates/*/tests/*/main.rs"
+  runners:
+    - include: ["**/test_*.py", "**/*_test.py"]
+      exclude:
+        - "**/*.egg/**"
+        - "**/.*/**"
+        - "**/_darcs/**"
+        - "**/build/**"
+        - "**/CVS/**"
+        - "**/dist/**"
+        - "**/node_modules/**"
+        - "**/venv/**"
+        - "**/{arch}/**"
+        - "**/litellm/ui/**"
+        - "**/litellm/vscode-extension/**"
+        - "**/litellm/enterprise/**"
+        - "**/litellm/proxy-extras/**"
+        - "**/litellm/packaging/**"
+        - "**/litellm/rust/**"
+        - "**/litellm/scripts/**"
+        - "**/litellm/runtime/**"
+    - include: ["**/*_test.go"]
+      exclude: ["**/testdata/**", "**/_*/**", "**/.*/**", "**/_*", "**/.*"]
+    - include:
+        - "litellm/ui/litellm-dashboard/src/**/*.test.ts"
+        - "litellm/ui/litellm-dashboard/src/**/*.test.tsx"
+        - "litellm/ui/litellm-dashboard/tests/**/*.test.ts"
+        - "litellm/ui/litellm-dashboard/tests/**/*.test.tsx"
+      exclude: ["**/node_modules/**"]
+    - include: ["litellm/vscode-extension/test/**/*.test.ts"]
+    - include: ["litellm/scripts/*.test.ts"]
+    - include: ["tests/e2e/ui/**/*.spec.ts", "tests/e2e/ui/**/*.setup.ts"]
+      exclude: ["**/*.test.*", "**/integrationCritical/**", "**/oidc/**", "**/controlPlane/**"]
+    - include: ["tests/e2e/ui/**/oidc/**/*.spec.ts"]
+    - include: ["tests/e2e/ui/controlPlane/**/*.spec.ts"]
+    - include: ["tests/e2e/ui/tests/integrationCritical/**/*.spec.ts"]
+    - include:
+        - "litellm/rust/crates/*/src/**/*.rs"
+        - "litellm/rust/crates/*/tests/*.rs"
+        - "litellm/rust/crates/*/tests/*/main.rs"
 
 authors:
   low:

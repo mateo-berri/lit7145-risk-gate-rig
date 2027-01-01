@@ -93,10 +93,16 @@ class PathRules(BaseModel):
     low: tuple[str, ...]
 
 
+class RunnerRules(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    include: tuple[str, ...]
+    exclude: tuple[str, ...] = ()
+
+
 class TestRules(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     files: tuple[str, ...]
-    collected: tuple[str, ...] = ()
+    runners: tuple[RunnerRules, ...] = ()
 
 
 class AuthorRules(BaseModel):
@@ -133,6 +139,19 @@ class PathMatcher:
 
 
 @dataclass(frozen=True, slots=True)
+class RunnerMatcher:
+    include: PathMatcher
+    exclude: PathMatcher
+
+    @staticmethod
+    def from_rules(rules: RunnerRules) -> RunnerMatcher:
+        return RunnerMatcher(PathMatcher.from_globs(rules.include), PathMatcher.from_globs(rules.exclude))
+
+    def collects(self, path: str) -> bool:
+        return self.include.matches(path) and not self.exclude.matches(path)
+
+
+@dataclass(frozen=True, slots=True)
 class FileChange:
     path: str
     added_lines: tuple[str, ...]
@@ -157,7 +176,7 @@ class Rules:
     medium_paths: PathMatcher
     low_paths: PathMatcher
     test_files: PathMatcher
-    collected_tests: PathMatcher
+    runners: tuple[RunnerMatcher, ...]
     size_ignored: PathMatcher
     additive_rows: PathMatcher
     spans: tuple[tuple[str, PathMatcher], ...]
@@ -171,7 +190,7 @@ class Rules:
             medium_paths=PathMatcher.from_globs(config.paths.medium),
             low_paths=PathMatcher.from_globs(config.paths.low),
             test_files=PathMatcher.from_globs(config.tests.files),
-            collected_tests=PathMatcher.from_globs(config.tests.collected),
+            runners=tuple(RunnerMatcher.from_rules(runner) for runner in config.tests.runners),
             size_ignored=PathMatcher.from_globs(config.size.ignore),
             additive_rows=PathMatcher.from_globs(config.guards.additive_rows),
             spans=tuple((name, PathMatcher.from_globs(globs)) for name, globs in config.modules.high_spans.items()),
@@ -197,13 +216,19 @@ class Rules:
             return None
         return partial(rewritten_rows, regions=frozenset(self.config.guards.cross_region_prefixes))
 
+    def collects(self, path: str) -> bool:
+        return any(runner.collects(path) for runner in self.runners)
+
+    def collects_test(self, path: str) -> bool:
+        return self.test_files.matches(path) and self.collects(path)
+
     def leaves_test_collection(self, change: FileChange) -> bool:
         previous: Final = change.previous_path
         if previous is None or not self.test_files.matches(previous):
             return False
         if not self.test_files.matches(change.path):
             return True
-        return self.collected_tests.matches(previous) and not self.collected_tests.matches(change.path)
+        return self.collects(previous) and not self.collects(change.path)
 
     def is_production(self, change: FileChange) -> bool:
         return self.change_tier(change) != "low"
@@ -399,19 +424,25 @@ def size_factor(changes: Sequence[FileChange], rules: Rules) -> Factor:
     return Factor("size", tier, f"{lines} line(s) across {files} file(s) outside the docs, tests, and model map tiers")
 
 
+def _added(changes: Sequence[FileChange], pattern: re.Pattern[str]) -> int:
+    return sum(1 for change in changes for line in change.added_lines if pattern.search(line))
+
+
+def _deleted(changes: Sequence[FileChange], pattern: re.Pattern[str]) -> int:
+    return sum(1 for change in changes for line in change.deleted_lines if pattern.search(line))
+
+
 def _net(changes: Sequence[FileChange], pattern: re.Pattern[str]) -> int:
-    added: Final = sum(1 for change in changes for line in change.added_lines if pattern.search(line))
-    deleted: Final = sum(1 for change in changes for line in change.deleted_lines if pattern.search(line))
-    return added - deleted
+    return _added(changes, pattern) - _deleted(changes, pattern)
 
 
 def _test_names(lines: Sequence[str]) -> frozenset[str]:
     return frozenset(match[1] or match[3] or match[4] for line in lines if (match := TEST_NAME_RE.match(line)))
 
 
-def _removed_test_names(changes: Sequence[FileChange]) -> tuple[str, ...]:
-    deleted: Final = _test_names(tuple(line for change in changes for line in change.deleted_lines))
-    added: Final = _test_names(tuple(line for change in changes for line in change.added_lines))
+def _removed_test_names(collected_before: Sequence[FileChange], collected_after: Sequence[FileChange]) -> tuple[str, ...]:
+    deleted: Final = _test_names(tuple(line for change in collected_before for line in change.deleted_lines))
+    added: Final = _test_names(tuple(line for change in collected_after for line in change.added_lines))
     return tuple(sorted(deleted - added))
 
 
@@ -425,15 +456,23 @@ def tests_factor(changes: Sequence[FileChange], rules: Rules) -> Factor:
     inline_rust: Final = tuple(
         change for change in changes if change.path.endswith(".rs") and not rules.test_files.matches(change.path)
     )
-    net_tests: Final = _net(test_changes, TEST_DEF_RE) + _net(inline_rust, RUST_TEST_ATTR_RE)
-    removed_names: Final = _removed_test_names(test_changes)
+    collected_before: Final = tuple(
+        change for change in changes if rules.collects_test(change.previous_path or change.path)
+    )
+    collected_after: Final = tuple(change for change in changes if rules.collects_test(change.path))
+    net_tests: Final = (
+        _added(collected_after, TEST_DEF_RE)
+        - _deleted(collected_before, TEST_DEF_RE)
+        + _net(inline_rust, RUST_TEST_ATTR_RE)
+    )
+    removed_names: Final = _removed_test_names(collected_before, collected_after)
     removed: Final = max(-net_tests, len(removed_names))
     net_skips: Final = _net(test_changes, SKIP_RE) + _net(inline_rust, RUST_IGNORE_RE)
     silenced: Final = sum(
         max(_net((change,), SKIP_CALL_RE), 0) for change in test_changes if _net((change,), TEST_DEF_RE) <= 0
     )
     net_asserts: Final = _net(test_changes, ASSERT_RE) + _net(inline_rust, RUST_ASSERT_RE)
-    net_classes: Final = _net(test_changes, TEST_CLASS_RE)
+    net_classes: Final = _added(collected_after, TEST_CLASS_RE) - _deleted(collected_before, TEST_CLASS_RE)
     production_changed: Final = any(rules.is_production(change) for change in changes)
     if removed > 0:
         named: Final = f": {_listed(removed_names)}" if removed_names else ""
