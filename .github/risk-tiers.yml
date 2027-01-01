@@ -198,9 +198,17 @@ tests:
   collected:
     - "**/test_*.py"
     - "**/*_test.py"
-    - "**/*.test.*"
-    - "**/*.spec.*"
     - "**/*_test.go"
+    - "litellm/ui/litellm-dashboard/src/**/*.test.ts"
+    - "litellm/ui/litellm-dashboard/src/**/*.test.tsx"
+    - "litellm/ui/litellm-dashboard/tests/**/*.test.ts"
+    - "litellm/ui/litellm-dashboard/tests/**/*.test.tsx"
+    - "litellm/vscode-extension/test/**/*.test.ts"
+    - "litellm/scripts/*.test.ts"
+    - "tests/e2e/ui/**/*.spec.ts"
+    - "tests/e2e/ui/**/*.setup.ts"
+    - "litellm/rust/crates/*/tests/*.rs"
+    - "litellm/rust/crates/*/tests/*/main.rs"
 
 authors:
   low:
