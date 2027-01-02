@@ -234,7 +234,9 @@ tests:
     - include: ["tests/e2e/ui/controlPlane/**/*.spec.ts"]
     - include: ["tests/e2e/ui/tests/integrationCritical/**/*.spec.ts"]
     - include:
-        - "litellm/rust/crates/*/src/**/*.rs"
+        - "litellm/rust/crates/*/src/lib.rs"
+        - "litellm/rust/crates/*/src/main.rs"
+        - "litellm/rust/crates/*/src/bin/*.rs"
         - "litellm/rust/crates/*/tests/*.rs"
         - "litellm/rust/crates/*/tests/*/main.rs"
 
