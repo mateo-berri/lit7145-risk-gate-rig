@@ -15,5 +15,11 @@
         "input_cost_per_second": 0.000833333333333,
         "litellm_provider": "openai",
         "mode": "realtime"
+    },
+    "gemini-2.5-flash": {
+        "input_cost_per_token": 3e-07,
+        "output_cost_per_token": 2.5e-06,
+        "litellm_provider": "vertex_ai-language-models",
+        "mode": "chat"
     }
 }
