@@ -1,5 +1,7 @@
 use litellm_llms_probe::status_for;
 
+mod more;
+
 fn expect_status(key: &str, wanted: u16) {
     let got = status_for(key);
     if got != wanted {
