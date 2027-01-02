@@ -1,0 +1,11 @@
+[package]
+name = "litellm-llms-probe"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "litellm_llms_probe"
+path = "src/lib.rs"
+
+[features]
+live = []
