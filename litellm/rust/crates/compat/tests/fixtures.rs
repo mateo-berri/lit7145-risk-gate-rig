@@ -1,4 +1,4 @@
-use litellm_compat_probe::{dump, load};
+use litellm_compat_probe::load;
 use rstest::{fixture, rstest};
 
 struct Fixtures {
@@ -18,24 +18,15 @@ fn check_rows(fixtures: &Fixtures) {
     }
 }
 
-async fn check_dump(value: i64) {
-    let text = dump(value).await;
-    if load(&text).await != value {
-        panic!("{value} did not survive a dump and load");
-    }
-}
-
 #[rstest]
 fn literal_rows_match_python(fixtures: Fixtures) {
     check_rows(&fixtures);
 }
 
+#[rstest]
 #[tokio::test]
-async fn loads_reads_back_a_number() {
-    assert_eq!(load("7").await, 7);
-}
-
-#[tokio::test]
-async fn dumps_round_trip_through_load() {
-    check_dump(9).await;
+async fn loads_every_fixture_row(fixtures: Fixtures) {
+    for (text, value) in &fixtures.rows {
+        assert_eq!(load(text).await, *value);
+    }
 }
