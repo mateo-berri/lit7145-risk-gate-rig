@@ -6,7 +6,7 @@ import posixpath
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial, reduce
 from itertools import chain
@@ -29,17 +29,27 @@ TEST_NAME_RE: Final = re.compile(
 TEST_CLASS_RE: Final = re.compile(r"^\s*class\s+Test\w*\s*[(:]")
 SKIP_RE: Final = re.compile(
     r"pytest\.mark\.(?:skip(?!if)|xfail)|unittest\.skip\b"
-    r"|\b(?:it|test|describe)\.(?:skip\(\s*[\"'`]|only\()|\bx(?:it|test|describe)\(|#\[ignore\b"
+    r"|\b(?:it|test|describe)\.(?:skip\(\s*[\"'`]|only\()|\bx(?:it|test|describe)\("
     r"|\bskip(?:if|If)\(\s*True\b|^\s*__test__\s*=\s*False\b"
     r"|\bcollect_ignore(?:_glob)?\s*[+=]|\bdef\s+pytest_(?:ignore_collect|collection_modifyitems)\b"
 )
 RUST_TEST_ATTRIBUTE_RE: Final = re.compile(r"^#\[\s*(?:\w+::)*(?:test|rstest)\b(?!\s*::)")
-RUST_GATE_RE: Final = re.compile(r"^#!?\[\s*(?:cfg\s*\((?!\s*test\s*\)\s*\])|cfg_attr\s*\(.*\bignore\b)")
+RUST_GATE_RE: Final = re.compile(r"^#!?\[\s*(?:ignore\b|cfg\s*\((?!\s*test\s*\)\s*\])|cfg_attr\s*\(.*\bignore\b)")
 RUST_FN_RE: Final = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe)\s+)*fn\s+(\w+)")
-RUST_MOD_RE: Final = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
-RUST_TEST_MOD_RE: Final = re.compile(r"^\s*mod\s+tests?\s*;")
-RUST_IGNORE_RE: Final = re.compile(r"^\s*#\[ignore\b")
+RUST_MOD_RE: Final = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*([;{])")
 RUST_ASSERT_RE: Final = re.compile(r"\bassert(?:_eq|_ne)?!\(")
+RUST_NON_CODE_RE: Final = re.compile(
+    r"//[^\n]*"
+    r"|/\*(?:[^*/]|\*(?!/)|/(?!\*)|/\*(?:[^*]|\*(?!/))*\*/)*\*/"
+    r'|b?r(#*)".*?"\1'
+    r'|b?"(?:\\.|[^"\\])*"'
+    r"|b?'(?:\\(?:u\{[0-9a-fA-F]{1,6}\}|.)|[^'\\\n])'",
+    re.DOTALL,
+)
+NON_NEWLINE_RE: Final = re.compile(r"[^\n]")
+RUST_TEST_MODULE_NAMES: Final = frozenset({"test", "tests"})
+RUST_PATH_ATTRIBUTE_RE: Final = re.compile(r'^#\[\s*path\s*=\s*"([^"]+)"\s*\]')
+COMMENT_LINE_RE: Final = re.compile(r"^\s*(?:#(?!!?\[)|//|/\*|\*)")
 SKIP_CALL_RE: Final = re.compile(
     r"\bpytest\.(?:skip|importorskip)\(|\b(?:it|test|describe)\.fixme\(|@pytest\.mark\.skipif\(|@unittest\.skip(?:If|Unless)\("
     r"|\bpytestmark\s*=.*\bskipif\(|\btest\.skip\((?!\s*[\"'`])"
@@ -168,9 +178,18 @@ class RustTest:
 
 
 @dataclass(frozen=True, slots=True)
+class RustSource:
+    tests: tuple[RustTest, ...] = ()
+    modules: frozenset[str] = frozenset()
+    gated_modules: frozenset[str] = frozenset()
+    module_paths: frozenset[str] = frozenset()
+    asserts: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class RustFile:
-    before: tuple[RustTest, ...]
-    after: tuple[RustTest, ...]
+    before: RustSource
+    after: RustSource
     kept_in_place: bool
 
 
@@ -451,12 +470,16 @@ def size_factor(changes: Sequence[FileChange], rules: Rules) -> Factor:
     return Factor("size", tier, f"{lines} line(s) across {files} file(s) outside the docs, tests, and model map tiers")
 
 
+def _matching(lines: Sequence[str], pattern: re.Pattern[str]) -> int:
+    return sum(1 for line in lines if pattern.search(line) and not COMMENT_LINE_RE.match(line))
+
+
 def _added(changes: Sequence[FileChange], pattern: re.Pattern[str]) -> int:
-    return sum(1 for change in changes for line in change.added_lines if pattern.search(line))
+    return sum(_matching(change.added_lines, pattern) for change in changes)
 
 
 def _deleted(changes: Sequence[FileChange], pattern: re.Pattern[str]) -> int:
-    return sum(1 for change in changes for line in change.deleted_lines if pattern.search(line))
+    return sum(_matching(change.deleted_lines, pattern) for change in changes)
 
 
 def _net(changes: Sequence[FileChange], pattern: re.Pattern[str]) -> int:
@@ -477,20 +500,28 @@ def _moved_out_of_tests(changes: Sequence[FileChange], rules: Rules) -> tuple[st
     return tuple(change.previous_path or change.path for change in changes if rules.leaves_test_collection(change))
 
 
-def _rust_module_name(path: str) -> str:
-    stem: Final = posixpath.splitext(posixpath.basename(path))[0]
-    return posixpath.basename(posixpath.dirname(path)) if stem == "mod" else stem
+def _rust_module_paths(declaring_path: str, name: str, rules: Rules) -> tuple[str, str]:
+    directory, filename = posixpath.split(declaring_path)
+    stem: Final = posixpath.splitext(filename)[0]
+    owns_directory: Final = stem == "mod" or rules.collects(declaring_path)
+    parent: Final = directory if owns_directory else posixpath.join(directory, stem)
+    return posixpath.join(parent, f"{name}.rs"), posixpath.join(parent, name, "mod.rs")
 
 
-def _declared_rust_modules(changes: Sequence[FileChange]) -> frozenset[str]:
-    added: Final = tuple(line for change in changes if change.path.endswith(".rs") for line in change.added_lines)
-    return frozenset(match[1] for line in added if (match := RUST_MOD_RE.match(line)))
+def _declared_module_paths(change: FileChange, rust: RustFile, rules: Rules) -> Iterator[str]:
+    directory: Final = posixpath.dirname(change.path)
+    explicit: Final = (posixpath.normpath(posixpath.join(directory, path)) for path in rust.after.module_paths)
+    return chain(
+        chain.from_iterable(_rust_module_paths(change.path, name, rules) for name in rust.after.modules), explicit
+    )
 
 
-def _compiled_after(change: FileChange, rules: Rules, declared: frozenset[str]) -> bool:
-    if change.rust is None:
-        return False
-    return rules.collects(change.path) or change.rust.kept_in_place or _rust_module_name(change.path) in declared
+def _compiled_after(change: FileChange, rust: RustFile, rules: Rules, declared: frozenset[str]) -> bool:
+    return rules.collects(change.path) or rust.kept_in_place or change.path in declared
+
+
+def _test_modules(modules: frozenset[str], path: str, rules: Rules) -> frozenset[str]:
+    return modules if rules.test_files.matches(path) else modules & RUST_TEST_MODULE_NAMES
 
 
 @dataclass(frozen=True, slots=True)
@@ -498,34 +529,47 @@ class RustTestDelta:
     net: int
     removed_names: frozenset[str]
     newly_gated: int
+    net_modules: int
+    net_asserts: int
 
 
 def _rust_test_delta(changes: Sequence[FileChange], rules: Rules) -> RustTestDelta:
-    declared: Final = _declared_rust_modules(changes)
-    before: Final = tuple(chain.from_iterable(change.rust.before for change in changes if change.rust is not None))
+    rust_files: Final = tuple((change, change.rust) for change in changes if change.rust is not None)
+    declared: Final = frozenset(
+        chain.from_iterable(_declared_module_paths(change, rust, rules) for change, rust in rust_files)
+    )
+    before: Final = tuple(chain.from_iterable(rust.before.tests for _, rust in rust_files))
     after: Final = tuple(
         chain.from_iterable(
-            change.rust.after
-            for change in changes
-            if change.rust is not None and _compiled_after(change, rules, declared)
+            rust.after.tests for change, rust in rust_files if _compiled_after(change, rust, rules, declared)
         )
     )
-    open_before: Final = frozenset(test.name for test in before if not test.gated)
     gated_before: Final = frozenset(test.name for test in before if test.gated)
     gated_after: Final = frozenset(test.name for test in after if test.gated)
+    newly_gated_modules: Final = sum(
+        len(
+            _test_modules(rust.after.gated_modules, change.path, rules)
+            - _test_modules(rust.before.gated_modules, change.path, rules)
+        )
+        for change, rust in rust_files
+    )
     return RustTestDelta(
         net=len(after) - len(before),
         removed_names=frozenset(test.name for test in before) - frozenset(test.name for test in after),
-        newly_gated=len((gated_after - gated_before) & open_before),
+        newly_gated=len(gated_after - gated_before) + newly_gated_modules,
+        net_modules=sum(
+            len(_test_modules(rust.after.modules, change.path, rules))
+            - len(_test_modules(rust.before.modules, change.path, rules))
+            for change, rust in rust_files
+        ),
+        net_asserts=sum(rust.after.asserts - rust.before.asserts for _, rust in rust_files),
     )
 
 
 def tests_factor(changes: Sequence[FileChange], rules: Rules) -> Factor:
     test_changes: Final = tuple(change for change in changes if rules.test_files.matches(change.path))
+    non_rust_test_changes: Final = tuple(change for change in test_changes if not change.path.endswith(".rs"))
     moved_out: Final = _moved_out_of_tests(changes, rules)
-    inline_rust: Final = tuple(
-        change for change in changes if change.path.endswith(".rs") and not rules.test_files.matches(change.path)
-    )
     tests_before: Final = tuple(
         change
         for change in changes
@@ -540,14 +584,12 @@ def tests_factor(changes: Sequence[FileChange], rules: Rules) -> Factor:
         sorted(frozenset(_removed_test_names(tests_before, collected_after)) | rust.removed_names)
     )
     removed: Final = max(-net_tests, len(removed_names))
-    net_skips: Final = _net(test_changes, SKIP_RE) + _net(inline_rust, RUST_IGNORE_RE) + rust.newly_gated
+    net_skips: Final = _net(non_rust_test_changes, SKIP_RE) + rust.newly_gated
     silenced: Final = sum(
         max(_net((change,), SKIP_CALL_RE), 0) for change in test_changes if _net((change,), TEST_DEF_RE) <= 0
     )
-    net_asserts: Final = _net(test_changes, ASSERT_RE) + _net(inline_rust, RUST_ASSERT_RE)
+    net_asserts: Final = _net(non_rust_test_changes, ASSERT_RE) + rust.net_asserts
     net_classes: Final = _added(collected_after, TEST_CLASS_RE) - _deleted(tests_before, TEST_CLASS_RE)
-    rust_test_files: Final = tuple(change for change in test_changes if change.path.endswith(".rs"))
-    net_modules: Final = _net(rust_test_files, RUST_MOD_RE) + _net(inline_rust, RUST_TEST_MOD_RE)
     production_changed: Final = any(rules.is_production(change) for change in changes)
     if removed > 0:
         named: Final = f": {_listed(removed_names)}" if removed_names else ""
@@ -560,8 +602,8 @@ def tests_factor(changes: Sequence[FileChange], rules: Rules) -> Factor:
         )
     if net_classes < 0:
         return Factor("tests", "high", f"{-net_classes} test class(es) removed or renamed")
-    if net_modules < 0:
-        return Factor("tests", "high", f"{-net_modules} Rust test module declaration(s) removed")
+    if rust.net_modules < 0:
+        return Factor("tests", "high", f"{-rust.net_modules} Rust test module declaration(s) removed")
     if net_skips > 0:
         return Factor("tests", "high", f"{net_skips} skip marker(s) added")
     if silenced > 0:
@@ -677,8 +719,8 @@ def _with_rust_tests(change: FileChange, base: str, head: str, read_file: ReadFi
     base_text: Final = read_file(base, previous) if previous.endswith(".rs") else None
     head_text: Final = read_file(head, change.path) if change.path.endswith(".rs") else None
     rust: Final = RustFile(
-        before=rust_tests(base_text or ""),
-        after=rust_tests(head_text or ""),
+        before=rust_source(base_text or ""),
+        after=rust_source(head_text or ""),
         kept_in_place=change.previous_path is None and base_text is not None,
     )
     return replace(change, rust=rust)
@@ -687,35 +729,92 @@ def _with_rust_tests(change: FileChange, base: str, head: str, read_file: ReadFi
 @dataclass(frozen=True, slots=True)
 class _RustScan:
     tests: tuple[RustTest, ...] = ()
+    modules: frozenset[str] = frozenset()
+    gated_modules: frozenset[str] = frozenset()
+    module_paths: frozenset[str] = frozenset()
     attributes: tuple[str, ...] = ()
+    attribute_path: str | None = None
     open_brackets: int = 0
     file_gated: bool = False
+    depth: int = 0
+    gated_depths: tuple[int, ...] = ()
 
 
 def _bracket_balance(line: str) -> int:
     return line.count("[") - line.count("]")
 
 
-def _scan_rust_line(scan: _RustScan, raw: str) -> _RustScan:
-    line: Final = raw.strip()
+def _rust_code(text: str) -> str:
+    return RUST_NON_CODE_RE.sub(lambda literal: NON_NEWLINE_RE.sub(" ", literal[0]), text)
+
+
+def _scan_rust_line(scan: _RustScan, lines: tuple[str, str]) -> _RustScan:
+    code, raw = lines
+    line: Final = code.strip()
+    depth: Final = scan.depth + line.count("{") - line.count("}")
+    scanned: Final = _scan_rust_item(scan, line, raw.strip())
+    return replace(scanned, depth=depth, gated_depths=tuple(inner for inner in scanned.gated_depths if inner <= depth))
+
+
+def _path_attribute(raw: str) -> str | None:
+    match: Final = RUST_PATH_ATTRIBUTE_RE.match(raw)
+    return match[1] if match else None
+
+
+def _consumed(scan: _RustScan) -> _RustScan:
+    return replace(scan, attributes=(), attribute_path=None)
+
+
+def _scan_rust_item(scan: _RustScan, line: str, raw: str) -> _RustScan:
     if scan.open_brackets > 0:
         joined: Final = (*scan.attributes[:-1], f"{scan.attributes[-1]} {line}")
         return replace(scan, attributes=joined, open_brackets=scan.open_brackets + _bracket_balance(line))
     if line.startswith("#!["):
         return replace(scan, file_gated=scan.file_gated or bool(RUST_GATE_RE.match(line)))
     if line.startswith("#["):
-        return replace(scan, attributes=(*scan.attributes, line), open_brackets=_bracket_balance(line))
-    if not line or line.startswith(("/", "*")):
+        return replace(
+            scan,
+            attributes=(*scan.attributes, line),
+            attribute_path=_path_attribute(raw) or scan.attribute_path,
+            open_brackets=_bracket_balance(line),
+        )
+    if not line:
         return scan
+    gated: Final = (
+        scan.file_gated
+        or bool(scan.gated_depths)
+        or any(RUST_GATE_RE.match(attribute) for attribute in scan.attributes)
+    )
+    module: Final = RUST_MOD_RE.match(line)
+    if module is not None:
+        return _declare_rust_module(_consumed(scan), module[1], module[2] == "{", gated, scan.attribute_path)
     function: Final = RUST_FN_RE.match(line)
     if function is None or not any(RUST_TEST_ATTRIBUTE_RE.match(attribute) for attribute in scan.attributes):
-        return replace(scan, attributes=())
-    gated: Final = scan.file_gated or any(RUST_GATE_RE.match(attribute) for attribute in scan.attributes)
-    return replace(scan, tests=(*scan.tests, RustTest(function[1], gated)), attributes=())
+        return _consumed(scan)
+    return replace(_consumed(scan), tests=(*scan.tests, RustTest(function[1], gated)))
 
 
-def rust_tests(text: str) -> tuple[RustTest, ...]:
-    return reduce(_scan_rust_line, text.splitlines(), _RustScan()).tests
+def _declare_rust_module(scan: _RustScan, name: str, inline: bool, gated: bool, path: str | None) -> _RustScan:
+    if inline:
+        return replace(scan, gated_depths=(*scan.gated_depths, scan.depth + 1)) if gated else scan
+    return replace(
+        scan,
+        modules=scan.modules | {name},
+        gated_modules=scan.gated_modules | {name} if gated else scan.gated_modules,
+        module_paths=scan.module_paths if path is None else scan.module_paths | {path},
+    )
+
+
+def rust_source(text: str) -> RustSource:
+    code: Final = _rust_code(text)
+    scan: Final = reduce(_scan_rust_line, zip(code.splitlines(), text.splitlines()), _RustScan())
+    return RustSource(
+        tests=scan.tests,
+        modules=scan.modules,
+        gated_modules=scan.gated_modules,
+        module_paths=scan.module_paths,
+        asserts=len(RUST_ASSERT_RE.findall(code)),
+    )
 
 
 def git_show(repo: Path, rev: str, path: str) -> str | None:
