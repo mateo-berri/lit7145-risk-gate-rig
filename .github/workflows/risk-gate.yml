@@ -4,7 +4,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, edited]
     branches:
-      - qa15-trunk-new
+      - qa15-trunk-case
 
 permissions: {}
 
