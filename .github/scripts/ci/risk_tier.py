@@ -49,6 +49,7 @@ RUST_NON_CODE_RE: Final = re.compile(
 NON_NEWLINE_RE: Final = re.compile(r"[^\n]")
 RUST_TEST_MODULE_NAMES: Final = frozenset({"test", "tests"})
 RUST_PATH_ATTRIBUTE_RE: Final = re.compile(r'^#\[\s*path\s*=\s*"([^"]+)"\s*\]')
+LEADING_BLOCK_COMMENT_RE: Final = re.compile(r"^(?:\s*/\*.*?\*/|\s*\*/)+")
 COMMENT_LINE_RE: Final = re.compile(r"^\s*(?:#(?!!?\[)|//|/\*|\*)")
 SKIP_CALL_RE: Final = re.compile(
     r"\bpytest\.(?:skip|importorskip)\(|\b(?:it|test|describe)\.fixme\(|@pytest\.mark\.skipif\(|@unittest\.skip(?:If|Unless)\("
@@ -178,11 +179,16 @@ class RustTest:
 
 
 @dataclass(frozen=True, slots=True)
+class RustModule:
+    name: str
+    path: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class RustSource:
     tests: tuple[RustTest, ...] = ()
-    modules: frozenset[str] = frozenset()
+    modules: frozenset[RustModule] = frozenset()
     gated_modules: frozenset[str] = frozenset()
-    module_paths: frozenset[str] = frozenset()
     asserts: int = 0
 
 
@@ -191,6 +197,14 @@ class RustFile:
     before: RustSource
     after: RustSource
     kept_in_place: bool
+    orphaned: tuple[RustTest, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class LostModule:
+    declaring_path: str
+    module: RustModule
+    files: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -470,8 +484,14 @@ def size_factor(changes: Sequence[FileChange], rules: Rules) -> Factor:
     return Factor("size", tier, f"{lines} line(s) across {files} file(s) outside the docs, tests, and model map tiers")
 
 
+def _code(line: str) -> str | None:
+    code: Final = LEADING_BLOCK_COMMENT_RE.sub("", line)
+    return None if COMMENT_LINE_RE.match(code) else code
+
+
 def _matching(lines: Sequence[str], pattern: re.Pattern[str]) -> int:
-    return sum(1 for line in lines if pattern.search(line) and not COMMENT_LINE_RE.match(line))
+    codes: Final = (_code(line) for line in lines)
+    return sum(1 for code in codes if code is not None and pattern.search(code))
 
 
 def _added(changes: Sequence[FileChange], pattern: re.Pattern[str]) -> int:
@@ -500,28 +520,68 @@ def _moved_out_of_tests(changes: Sequence[FileChange], rules: Rules) -> tuple[st
     return tuple(change.previous_path or change.path for change in changes if rules.leaves_test_collection(change))
 
 
-def _rust_module_paths(declaring_path: str, name: str, rules: Rules) -> tuple[str, str]:
+def _module_files(declaring_path: str, module: RustModule, rules: Rules) -> tuple[str, ...]:
     directory, filename = posixpath.split(declaring_path)
+    if module.path is not None:
+        return (posixpath.normpath(posixpath.join(directory, module.path)),)
     stem: Final = posixpath.splitext(filename)[0]
     owns_directory: Final = stem == "mod" or rules.collects(declaring_path)
     parent: Final = directory if owns_directory else posixpath.join(directory, stem)
-    return posixpath.join(parent, f"{name}.rs"), posixpath.join(parent, name, "mod.rs")
+    return posixpath.join(parent, f"{module.name}.rs"), posixpath.join(parent, module.name, "mod.rs")
 
 
-def _declared_module_paths(change: FileChange, rust: RustFile, rules: Rules) -> Iterator[str]:
-    directory: Final = posixpath.dirname(change.path)
-    explicit: Final = (posixpath.normpath(posixpath.join(directory, path)) for path in rust.after.module_paths)
-    return chain(
-        chain.from_iterable(_rust_module_paths(change.path, name, rules) for name in rust.after.modules), explicit
+def _declared_files(declaring_path: str, modules: frozenset[RustModule], rules: Rules) -> Iterator[str]:
+    return chain.from_iterable(_module_files(declaring_path, module, rules) for module in modules)
+
+
+def _base_declared(rust_files: Sequence[tuple[FileChange, RustFile]], rules: Rules) -> frozenset[str]:
+    return frozenset(
+        chain.from_iterable(
+            _declared_files(change.previous_path or change.path, rust.before.modules, rules)
+            for change, rust in rust_files
+        )
     )
 
 
-def _compiled_after(change: FileChange, rust: RustFile, rules: Rules, declared: frozenset[str]) -> bool:
-    return rules.collects(change.path) or rust.kept_in_place or change.path in declared
+def _head_declared(rust_files: Sequence[tuple[FileChange, RustFile]], rules: Rules) -> frozenset[str]:
+    return frozenset(
+        chain.from_iterable(_declared_files(change.path, rust.after.modules, rules) for change, rust in rust_files)
+    )
+
+
+def _rust_files(changes: Sequence[FileChange]) -> tuple[tuple[FileChange, RustFile], ...]:
+    return tuple((change, change.rust) for change in changes if change.rust is not None)
+
+
+def _lost_modules(changes: Sequence[FileChange], rules: Rules) -> tuple[LostModule, ...]:
+    rust_files: Final = _rust_files(changes)
+    head_declared: Final = _head_declared(rust_files, rules)
+    touched: Final = frozenset(
+        chain.from_iterable((change.path, change.previous_path or change.path) for change in changes)
+    )
+    candidates: Final = chain.from_iterable(_declared_modules(change, rust, rules) for change, rust in rust_files)
+    return tuple(lost for lost in candidates if head_declared.isdisjoint(lost.files) and touched.isdisjoint(lost.files))
+
+
+def _declared_modules(change: FileChange, rust: RustFile, rules: Rules) -> Iterator[LostModule]:
+    declaring: Final = change.previous_path or change.path
+    return (LostModule(change.path, module, _module_files(declaring, module, rules)) for module in rust.before.modules)
+
+
+def _compiled_after(
+    change: FileChange, rust: RustFile, rules: Rules, base_declared: frozenset[str], head_declared: frozenset[str]
+) -> bool:
+    if rules.collects(change.path) or change.path in head_declared:
+        return True
+    return rust.kept_in_place and change.path not in base_declared
 
 
 def _test_modules(modules: frozenset[str], path: str, rules: Rules) -> frozenset[str]:
     return modules if rules.test_files.matches(path) else modules & RUST_TEST_MODULE_NAMES
+
+
+def _lost_test_module(lost: LostModule, rules: Rules) -> bool:
+    return rules.test_files.matches(lost.declaring_path) or lost.module.name in RUST_TEST_MODULE_NAMES
 
 
 @dataclass(frozen=True, slots=True)
@@ -529,19 +589,20 @@ class RustTestDelta:
     net: int
     removed_names: frozenset[str]
     newly_gated: int
-    net_modules: int
+    lost_modules: int
     net_asserts: int
 
 
 def _rust_test_delta(changes: Sequence[FileChange], rules: Rules) -> RustTestDelta:
-    rust_files: Final = tuple((change, change.rust) for change in changes if change.rust is not None)
-    declared: Final = frozenset(
-        chain.from_iterable(_declared_module_paths(change, rust, rules) for change, rust in rust_files)
-    )
-    before: Final = tuple(chain.from_iterable(rust.before.tests for _, rust in rust_files))
+    rust_files: Final = _rust_files(changes)
+    base_declared: Final = _base_declared(rust_files, rules)
+    head_declared: Final = _head_declared(rust_files, rules)
+    before: Final = tuple(chain.from_iterable((*rust.before.tests, *rust.orphaned) for _, rust in rust_files))
     after: Final = tuple(
         chain.from_iterable(
-            rust.after.tests for change, rust in rust_files if _compiled_after(change, rust, rules, declared)
+            rust.after.tests
+            for change, rust in rust_files
+            if _compiled_after(change, rust, rules, base_declared, head_declared)
         )
     )
     gated_before: Final = frozenset(test.name for test in before if test.gated)
@@ -557,11 +618,7 @@ def _rust_test_delta(changes: Sequence[FileChange], rules: Rules) -> RustTestDel
         net=len(after) - len(before),
         removed_names=frozenset(test.name for test in before) - frozenset(test.name for test in after),
         newly_gated=len(gated_after - gated_before) + newly_gated_modules,
-        net_modules=sum(
-            len(_test_modules(rust.after.modules, change.path, rules))
-            - len(_test_modules(rust.before.modules, change.path, rules))
-            for change, rust in rust_files
-        ),
+        lost_modules=sum(1 for lost in _lost_modules(changes, rules) if _lost_test_module(lost, rules)),
         net_asserts=sum(rust.after.asserts - rust.before.asserts for _, rust in rust_files),
     )
 
@@ -602,8 +659,8 @@ def tests_factor(changes: Sequence[FileChange], rules: Rules) -> Factor:
         )
     if net_classes < 0:
         return Factor("tests", "high", f"{-net_classes} test class(es) removed or renamed")
-    if rust.net_modules < 0:
-        return Factor("tests", "high", f"{-rust.net_modules} Rust test module declaration(s) removed")
+    if rust.lost_modules > 0:
+        return Factor("tests", "high", f"{rust.lost_modules} Rust test module declaration(s) removed")
     if net_skips > 0:
         return Factor("tests", "high", f"{net_skips} skip marker(s) added")
     if silenced > 0:
@@ -700,7 +757,48 @@ def rewritten_rows(base_text: str | None, head_text: str | None, regions: frozen
 def with_guards(
     changes: Sequence[FileChange], rules: Rules, base: str, head: str, read_file: ReadFile
 ) -> tuple[FileChange, ...]:
-    return tuple(_guarded(change, rules, base, head, read_file) for change in changes)
+    guarded: Final = tuple(_guarded(change, rules, base, head, read_file) for change in changes)
+    return _with_orphaned_tests(guarded, rules, base, read_file)
+
+
+def _orphaned_tests(
+    files: tuple[str, ...], rules: Rules, base: str, read_file: ReadFile, seen: frozenset[str]
+) -> tuple[RustTest, ...]:
+    found: Final = next(
+        ((path, text) for path in files if path not in seen and (text := read_file(base, path)) is not None), None
+    )
+    if found is None:
+        return ()
+    path, text = found
+    source: Final = rust_source(text)
+    nested: Final = (
+        _orphaned_tests(_module_files(path, module, rules), rules, base, read_file, seen | {path})
+        for module in source.modules
+    )
+    return (*source.tests, *chain.from_iterable(nested))
+
+
+def _with_orphaned_tests(
+    changes: tuple[FileChange, ...], rules: Rules, base: str, read_file: ReadFile
+) -> tuple[FileChange, ...]:
+    lost: Final = _lost_modules(changes, rules)
+    return tuple(
+        _with_orphans(
+            change, tuple(item for item in lost if item.declaring_path == change.path), rules, base, read_file
+        )
+        for change in changes
+    )
+
+
+def _with_orphans(
+    change: FileChange, lost: tuple[LostModule, ...], rules: Rules, base: str, read_file: ReadFile
+) -> FileChange:
+    if change.rust is None:
+        return change
+    orphaned: Final = tuple(
+        chain.from_iterable(_orphaned_tests(item.files, rules, base, read_file, frozenset()) for item in lost)
+    )
+    return replace(change, rust=replace(change.rust, orphaned=orphaned))
 
 
 def _guarded(change: FileChange, rules: Rules, base: str, head: str, read_file: ReadFile) -> FileChange:
@@ -729,9 +827,8 @@ def _with_rust_tests(change: FileChange, base: str, head: str, read_file: ReadFi
 @dataclass(frozen=True, slots=True)
 class _RustScan:
     tests: tuple[RustTest, ...] = ()
-    modules: frozenset[str] = frozenset()
+    modules: frozenset[RustModule] = frozenset()
     gated_modules: frozenset[str] = frozenset()
-    module_paths: frozenset[str] = frozenset()
     attributes: tuple[str, ...] = ()
     attribute_path: str | None = None
     open_brackets: int = 0
@@ -799,9 +896,8 @@ def _declare_rust_module(scan: _RustScan, name: str, inline: bool, gated: bool, 
         return replace(scan, gated_depths=(*scan.gated_depths, scan.depth + 1)) if gated else scan
     return replace(
         scan,
-        modules=scan.modules | {name},
+        modules=scan.modules | {RustModule(name, path)},
         gated_modules=scan.gated_modules | {name} if gated else scan.gated_modules,
-        module_paths=scan.module_paths if path is None else scan.module_paths | {path},
     )
 
 
@@ -812,7 +908,6 @@ def rust_source(text: str) -> RustSource:
         tests=scan.tests,
         modules=scan.modules,
         gated_modules=scan.gated_modules,
-        module_paths=scan.module_paths,
         asserts=len(RUST_ASSERT_RE.findall(code)),
     )
 
